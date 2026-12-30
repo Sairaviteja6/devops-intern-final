@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  lint:
+    name: Lint scripts and Dockerfile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify script executable bits
+        run: |
+          test -x scripts/sysinfo.sh
+          test -x scripts/healthcheck.sh
+
+      - name: Run ShellCheck on scripts
+        run: shellcheck scripts/sysinfo.sh scripts/healthcheck.sh
+
+      - name: Run Hadolint on Dockerfile
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: app/Dockerfile
+
+  build:
+    name: Build container image
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Derive lowercase image name
+        run: |
+          IMAGE_NAME="${REGISTRY}/$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          printf 'IMAGE_NAME=%s\n' "${IMAGE_NAME}" >> "${GITHUB_ENV}"
+
+      - name: Build image with BUILD_SHA
+        run: |
+          docker build \
+            --build-arg "BUILD_SHA=${{ github.sha }}" \
+            -t "${IMAGE_NAME}:${{ github.sha }}" \
+            ./app
+
+      - name: Verify image size is under 60 MB
+        run: |
+          size_bytes="$(docker image inspect "${IMAGE_NAME}:${{ github.sha }}" --format '{{.Size}}')"
+          printf 'Image size: %s bytes\n' "${size_bytes}"
+          test "${size_bytes}" -lt 62914560
+
+      - name: Save image archive
+        run: docker save "${IMAGE_NAME}:${{ github.sha }}" -o /tmp/nginx-image.tar
+
+      - name: Upload built image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nginx-image
+          path: /tmp/nginx-image.tar
+          retention-days: 1
+
+  test:
+    name: Integration test container
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nginx-image
+          path: /tmp
+
+      - name: Derive lowercase image name
+        run: |
+          IMAGE_NAME="${REGISTRY}/$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          printf 'IMAGE_NAME=%s\n' "${IMAGE_NAME}" >> "${GITHUB_ENV}"
+
+      - name: Load image and start container
+        run: |
+          docker load -i /tmp/nginx-image.tar
+          docker run -d --name ci-nginx-test -p 8080:8080 "${IMAGE_NAME}:${{ github.sha }}"
+
+      - name: Wait for container readiness
+        run: |
+          for _ in $(seq 1 15); do
+            if curl -fsS http://localhost:8080/healthz >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ci-nginx-test || true
+          exit 1
+
+      - name: Run healthcheck script and verify BUILD_SHA and non-root UID
+        run: |
+          ./scripts/healthcheck.sh http://localhost:8080
+          ./scripts/healthcheck.sh http://localhost:8080/healthz
+          uid="$(docker exec ci-nginx-test id -u)"
+          printf 'Container UID: %s\n' "${uid}"
+          test "${uid}" -ne 0
+          curl -fsSI http://localhost:8080/ | grep -i "X-Build-SHA: ${{ github.sha }}"
+
+      - name: Clean up test container
+        if: always()
+        run: docker rm -f ci-nginx-test >/dev/null 2>&1 || true
+
+  publish:
+    name: Publish image to GHCR
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download built image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nginx-image
+          path: /tmp
+
+      - name: Derive lowercase image name
+        run: |
+          IMAGE_NAME="${REGISTRY}/$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          printf 'IMAGE_NAME=%s\n' "${IMAGE_NAME}" >> "${GITHUB_ENV}"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Load, tag, and push image to GHCR
+        run: |
+          docker load -i /tmp/nginx-image.tar
+          docker tag "${IMAGE_NAME}:${{ github.sha }}" "${IMAGE_NAME}:latest"
+          docker push "${IMAGE_NAME}:${{ github.sha }}"
+          docker push "${IMAGE_NAME}:latest"
