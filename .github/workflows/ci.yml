@@ -131,11 +131,11 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Download built image artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: nginx-image
-          path: /tmp
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
 
       - name: Derive lowercase image name
         run: |
@@ -149,9 +149,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Load, tag, and push image to GHCR
-        run: |
-          docker load -i /tmp/nginx-image.tar
-          docker tag "${IMAGE_NAME}:${{ github.sha }}" "${IMAGE_NAME}:latest"
-          docker push "${IMAGE_NAME}:${{ github.sha }}"
-          docker push "${IMAGE_NAME}:latest"
+      - name: Build and push image to GHCR
+        uses: docker/build-push-action@v7
+        with:
+          context: ./app
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:latest
+          build-args: |
+            BUILD_SHA=${{ github.sha }}
